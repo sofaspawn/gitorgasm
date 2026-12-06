@@ -47,6 +47,8 @@ type Config struct {
 	ScoringBin         string  // Rust score binary run by the api and worker
 	GitHub             *GitHub // nil when the integration is not configured
 	GitHubPublicToken  string  // fine-grained PAT with read-only public access; empty disables public reports
+
+	TrustForwardedClientIP bool // leftmost X-Forwarded-For is the visitor; set only when every proxy in front of the API overwrites it
 }
 
 // Mode selects which settings are required.

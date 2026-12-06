@@ -32,9 +32,11 @@ const (
 	statementTimeout = 10 * time.Second
 	reportFreshFor   = 24 * time.Hour
 	// ReportLimit and ReportWindow bound new report requests per process across all visitors.
-	ReportLimit  = 30
-	ReportWindow = time.Hour
-	limiterKey   = "global"
+	// ReportSourceLimit bounds one network source, so no visitor can spend the shared allowance.
+	ReportLimit       = 30
+	ReportSourceLimit = 5
+	ReportWindow      = time.Hour
+	globalKey         = "global"
 )
 
 // Handler serves the /v1/public routes. SystemPool is used only to resolve an installation by login.
@@ -44,8 +46,11 @@ type Handler struct {
 	Jobs           *river.Client[pgx.Tx]
 	ReportsEnabled bool
 	Limiter        *admission.WindowLimiter
-	Log            *slog.Logger
-	Now            func() time.Time
+	Sources        *admission.WindowLimiter
+	// TrustForwardedIP makes the leftmost X-Forwarded-For entry the visitor. Without it the per-source limit is off.
+	TrustForwardedIP bool
+	Log              *slog.Logger
+	Now              func() time.Time
 }
 
 // subject is the resolved data source of one requested organization.
