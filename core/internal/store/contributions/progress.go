@@ -90,10 +90,19 @@ func LastFullCollection(ctx context.Context, q store.DBTX, installationID int64)
 	return &Collection{WindowEnd: row.WindowEnd, InputVersion: int(row.InputVersion)}, nil
 }
 
-// CollectionGapOpen reports whether a full pass that starts at now would repeat the latest one. It
-// would not when that pass used an older input version, which must be rebuilt.
-func CollectionGapOpen(last *Collection, now time.Time) bool {
-	return last != nil && last.InputVersion == InputVersion && last.WindowEnd.After(now.Add(-store.SyncGap))
+// NeedsRebuild reports whether the installation has no finished full pass of the current input version,
+// so a pass must run whatever the sync gap says.
+func NeedsRebuild(last *Collection) bool {
+	return last == nil || last.InputVersion != InputVersion
+}
+
+// CollectionWait is how long until a full pass may start again after last. It is zero when no pass
+// finished, when the last one used an older input version, which must be rebuilt, or when the gap is over.
+func CollectionWait(last *Collection, now time.Time) time.Duration {
+	if last == nil || last.InputVersion != InputVersion {
+		return 0
+	}
+	return max(0, last.WindowEnd.Add(store.SyncGap).Sub(now))
 }
 
 // IngestionInputVersion reports the last complete installation input version.

@@ -58,9 +58,11 @@ func syncCases() []syncCase {
 		{"synced and collected an hour ago", hour, nil, hour, current, true},
 		{"synced 25 hours ago", 25 * hour, nil, 25 * hour, current, false},
 		{"the last sync failed", hour, &failed, hour, current, false},
-		{"no collection ever finished", hour, nil, 0, 0, false},
-		{"collected under an older input version", hour, nil, hour, current - 1, false},
-		{"a late collection extends the gap", 25 * hour, nil, 2 * hour, current, true},
+		// Recovery of a missing or old collection belongs to the collector. It never lifts the sync gap.
+		{"no collection ever finished", hour, nil, 0, 0, true},
+		{"collected under an older input version", hour, nil, hour, current - 1, true},
+		{"a recent collection does not extend the gap", 25 * hour, nil, 2 * hour, current, false},
+		{"a recent collection does not lift the gap", hour, nil, 30 * time.Hour, current, true},
 	}
 }
 
@@ -188,5 +190,105 @@ func TestReconcileJoinsALiveSyncJob(t *testing.T) {
 	}
 	if got := reconcile(); got != 1 {
 		t.Fatalf("reconcile with a live sync job left %d sync jobs, want 1", got)
+	}
+}
+
+// A sync holds its full pass until the collection gap ends, however far away that is. A prior
+// collection that ran late leaves a valid refresh well over six hours from it, and the pass must not be
+// dropped. Refreshes and event-driven syncs behave the same.
+func TestSyncHoldsAFullPassUntilTheCollectionGapEnds(t *testing.T) {
+	const hour = time.Hour
+	for _, refresh := range []bool{true, false} {
+		for _, tc := range []struct {
+			name      string
+			collected time.Duration // zero: no finished collection
+			wait      time.Duration // how long the queued pass is held; zero runs now
+		}{
+			{"no collection yet", 0, 0},
+			{"the gap is over", 25 * hour, 0},
+			{"the gap ends in half an hour", 23*hour + 30*time.Minute, 30 * time.Minute},
+			{"a delayed prior collection leaves twenty hours", 4 * hour, 20 * hour},
+			{"a collection that started a minute ago", time.Minute, 24*hour - time.Minute},
+		} {
+			t.Run(map[bool]string{true: "refresh ", false: "event "}[refresh]+tc.name, func(t *testing.T) {
+				pool, gh := setup(t, &fakeGitHub{})
+				seedStale(t, pool)
+				if tc.collected > 0 {
+					seedCollection(t, pool, instID, tc.collected, contributions.InputVersion)
+				}
+				w := &sync.Worker{Pool: testdb.Worker(t, pool), GitHub: gh, Now: time.Now}
+				job := &river.Job[queue.SyncInstallation]{Args: queue.SyncInstallation{InstallationID: instID, Refresh: refresh}}
+				if err := w.Work(t.Context(), job); err != nil {
+					t.Fatal(err)
+				}
+				var held *time.Duration
+				var n int
+				if err := pool.QueryRow(t.Context(), `SELECT count(*), max(scheduled_at - now()) FROM river_job
+					WHERE kind = 'ingest_contributions' AND args->>'installation_id' = $1::bigint::text`, instID).Scan(&n, &held); err != nil {
+					t.Fatal(err)
+				}
+				if n != 1 {
+					t.Fatalf("queued full passes = %d, want 1", n)
+				}
+				if tc.wait > 0 && (held == nil || *held < tc.wait-time.Minute || *held > tc.wait+time.Minute) {
+					t.Fatalf("pass held for %v, want about %v", held, tc.wait)
+				}
+				if tc.wait == 0 && held != nil && *held > time.Minute {
+					t.Fatalf("pass held for %v, want it to run now", *held)
+				}
+			})
+		}
+	}
+}
+
+// An organization with no finished collection of the current input version gets a full pass from reconcile
+// at once, while its sync stays gated. Only a new pass rebuilds it, so the sync gap must not delay that.
+func TestReconcileRecoversAMissingOrOldCollectionWithoutLiftingTheSyncGap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		seed   func(t *testing.T, pool *pgxpool.Pool)
+		queued int
+		syncs  int
+	}{
+		{"no collection", func(t *testing.T, pool *pgxpool.Pool) {}, 1, 0},
+		{"older input version", func(t *testing.T, pool *pgxpool.Pool) {
+			seedCollection(t, pool, instID, time.Hour, contributions.InputVersion-1)
+		}, 1, 0},
+		{"current collection", func(t *testing.T, pool *pgxpool.Pool) {
+			seedCollection(t, pool, instID, time.Hour, contributions.InputVersion)
+		}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, _ := setup(t, &fakeGitHub{})
+			seedStale(t, pool)
+			seedSync(t, pool, instID, time.Hour, nil)
+			tc.seed(t, pool)
+			worker := testdb.Worker(t, pool)
+			tw := rivertest.NewWorker(t, riverpgxv5.New(worker), &river.Config{}, &maintenance.ReconcileWorker{Pool: worker, Maintenance: storemaintenance.NewSystem(testdb.System(t, pool))})
+			for range 2 { // the second run must not queue another pass
+				tx, err := worker.Begin(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tw.Work(t.Context(), t, tx, queue.Reconcile{}, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.Commit(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			count := func(kind string) (n int) {
+				if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM river_job WHERE kind = $1`, kind).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			if got := count("ingest_contributions"); got != tc.queued {
+				t.Fatalf("full passes queued = %d, want %d", got, tc.queued)
+			}
+			if got := count("sync_installation"); got != tc.syncs {
+				t.Fatalf("syncs queued = %d, want %d: the sync gap must stay", got, tc.syncs)
+			}
+		})
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/upayanmazumder/gitorgasm/core/internal/github/models"
 	"github.com/upayanmazumder/gitorgasm/core/internal/jobs/internal/execution"
 	"github.com/upayanmazumder/gitorgasm/core/internal/jobs/queue"
+	"github.com/upayanmazumder/gitorgasm/core/internal/store"
 	"github.com/upayanmazumder/gitorgasm/core/internal/store/contributions"
 	"github.com/upayanmazumder/gitorgasm/core/internal/store/scores"
 	"github.com/upayanmazumder/gitorgasm/core/internal/store/tenancy"
@@ -54,7 +55,7 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[queue.SyncInstallation
 func (w *Worker) refreshCovered(ctx context.Context, conn *pgxpool.Conn, id int64) (bool, error) {
 	covered := false
 	err := execution.WithWorkerConn(ctx, conn, id, func(tx pgx.Tx) error {
-		until, err := tenancy.RefreshGapUntil(ctx, tx, id, contributions.InputVersion, true)
+		until, err := tenancy.RefreshGapUntil(ctx, tx, id, true)
 		if err != nil || until == nil {
 			return err
 		}
@@ -145,7 +146,19 @@ func (w *Worker) sync(ctx context.Context, conn *pgxpool.Conn, id int64) (result
 			return err
 		}
 		if !queued {
-			if _, err := client.InsertTx(ctx, tx, full, nil); err != nil {
+			// A full pass starts no sooner than store.SyncGap after the last one. Hold it until that time,
+			// whatever the wait: a prior collection that ran late leaves a valid refresh far from it, and
+			// a pass dropped here would not come back. The ingest worker applies the same gate, so an
+			// early pass would only do nothing. Queued passes coalesce, so repeated syncs add no more.
+			last, err := contributions.LastFullCollection(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			var opts *river.InsertOpts
+			if contributions.CollectionWait(last, started) > 0 {
+				opts = &river.InsertOpts{ScheduledAt: last.WindowEnd.Add(store.SyncGap)}
+			}
+			if _, err := client.InsertTx(ctx, tx, full, opts); err != nil {
 				return err
 			}
 		}
